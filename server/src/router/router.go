@@ -68,11 +68,22 @@ func SetupRouter() *gin.Engine {
 	groupHandler := admin.NewGroupHandler()
 	userHandler := user.NewUserHandler()
 
+	// ========== 彩虹易支付 V1 兼容接口（根路径，供外部易支付应用直接接入） ==========
+	r.POST("/submit.php", middleware.IPRateLimit(60, time.Minute), apiHandler.EpaySubmit)
+	r.GET("/submit.php", middleware.IPRateLimit(60, time.Minute), apiHandler.EpaySubmit)
+	r.POST("/mapi.php", middleware.IPRateLimit(60, time.Minute), apiHandler.EpayMapi)
+	r.GET("/api.php", middleware.IPRateLimit(240, time.Minute), apiHandler.EpayAPI)
+	r.POST("/api.php", middleware.IPRateLimit(240, time.Minute), apiHandler.EpayAPI)
+
 	api := r.Group("/api")
 	{
 		// 支付接口（公开）
 		api.POST("/pay/submit", middleware.IPRateLimit(40, time.Minute), apiHandler.Submit)
 		api.POST("/pay/cashier_submit", middleware.IPRateLimit(50, time.Minute), apiHandler.CashierSubmit)
+		// 安全收银台（短期收银凭证，服务端按订单还原金额/商户/回调）
+		api.GET("/pay/cashier/info", middleware.IPRateLimit(120, time.Minute), apiHandler.CashierInfo)
+		api.POST("/pay/cashier/pay", middleware.IPRateLimit(40, time.Minute), apiHandler.CashierPay)
+		api.GET("/pay/cashier/status", middleware.IPRateLimit(240, time.Minute), apiHandler.CashierStatus)
 		api.POST("/pay/create", middleware.IPRateLimit(40, time.Minute), apiHandler.Create)
 		api.GET("/pay/query", middleware.IPRateLimit(120, time.Minute), apiHandler.Query)
 		api.POST("/pay/query", middleware.IPRateLimit(120, time.Minute), apiHandler.Query)

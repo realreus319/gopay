@@ -40,6 +40,7 @@ type Order struct {
 	Buyer       string    `gorm:"column:buyer" json:"buyer"`
 	Status      int       `gorm:"column:status;index:idx_order_status_addtime,priority:1" json:"status"`
 	Notify      int       `gorm:"column:notify" json:"notify"`
+	NotifyCount int       `gorm:"column:notify_count" json:"notify_count"`
 	Notifytime  time.Time `gorm:"column:notifytime" json:"notifytime"`
 	Invite      uint      `gorm:"column:invite" json:"invite"`
 	Invitemoney float64   `gorm:"column:invitemoney;type:decimal(10,2)" json:"invitemoney"`

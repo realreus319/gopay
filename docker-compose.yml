@@ -1,0 +1,26 @@
+services:
+  gopay:
+    build: .
+    image: realreus319/gopay:latest
+    container_name: gopay
+    restart: unless-stopped
+    # 只监听本机回环，由 1Panel OpenResty 反向代理并终结 HTTPS；
+    # 公网服务器带宽有限，收银台与支付回调走这里，业务应用仍留在 NAS。
+    ports:
+      - "127.0.0.1:18085:8080"
+    volumes:
+      # SQLite 数据库、备份、上传等全部持久化到此目录（相对 compose 文件）。
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/pay/types"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

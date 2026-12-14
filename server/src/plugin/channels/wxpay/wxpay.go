@@ -1,6 +1,7 @@
 package wxpay
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/aes"
@@ -16,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -28,8 +30,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/wechatpay-apiv3/wechatpay-go/core"
+	"github.com/wechatpay-apiv3/wechatpay-go/core/auth/verifiers"
 	"github.com/wechatpay-apiv3/wechatpay-go/core/consts"
+	"github.com/wechatpay-apiv3/wechatpay-go/core/downloader"
+	"github.com/wechatpay-apiv3/wechatpay-go/core/notify"
 	"github.com/wechatpay-apiv3/wechatpay-go/core/option"
+	"github.com/wechatpay-apiv3/wechatpay-go/services/payments"
 )
 
 // 微信支付插件
@@ -45,6 +51,9 @@ type WxpayConfig struct {
 	SerialNo     string `json:"serial_no"`     // 商户证书序列号（可留空自动解析）
 	PrivateKey   string `json:"private_key"`   // 商户私钥内容PEM
 	MerchantCert string `json:"merchant_cert"` // 商户证书内容PEM（用于自动解析序列号）
+	// 验签模式：platform_certificate=（推荐，SDK 自动下载/更新平台证书）; public_key=使用平台公钥验签;
+	// 留空时：若配置了 platform_public_key 走公钥模式，否则走平台证书自动下载。
+	SignMode string `json:"sign_mode"`
 	// 回调验签（平台公钥模式）
 	PlatformPublicKey   string `json:"platform_public_key"`    // 微信支付平台公钥内容(PEM)
 	PlatformPublicKeyID string `json:"platform_public_key_id"` // 微信支付平台公钥ID（PUB_KEY_ID_...）
@@ -200,6 +209,7 @@ func (p *WxpayPlugin) GetInfo() plugin.PluginInfo {
 			"private_key":            {Name: "商户私钥内容(PEM)", Type: "textarea", Note: "必填，直接粘贴"},
 			"merchant_cert":          {Name: "商户证书内容(PEM)", Type: "textarea", Note: "建议填写，可自动解析 serial_no"},
 			"platform_cert":          {Name: "微信支付平台证书内容(PEM)", Type: "textarea", Note: "证书模式验签使用（支持粘贴多段证书PEM）"},
+			"sign_mode":              {Name: "验签模式", Type: "input", Note: "platform_certificate=自动下载平台证书(推荐); public_key=平台公钥; 留空自动判断"},
 			"platform_public_key":    {Name: "微信支付平台公钥内容(PEM)", Type: "textarea", Note: "公钥模式回调验签使用（Wechatpay-Serial=PUB_KEY_ID_...）"},
 			"platform_public_key_id": {Name: "微信支付平台公钥ID", Type: "input", Note: "可选，填 PUB_KEY_ID_...，用于校验回调头中的 Wechatpay-Serial"},
 			"serial_no":              {Name: "商户证书序列号", Type: "input", Note: "可选；不填将从 merchant_cert 自动计算"},
@@ -294,6 +304,40 @@ func (p *WxpayPlugin) getConfig(channel model.Channel) (*WxpayConfig, error) {
 	return cfg, nil
 }
 
+// signMode 归一下达的验签模式：
+//   - 显式 platform_certificate → 平台证书自动下载
+//   - 显式 public_key → 平台公钥
+//   - 留空 → 若配置了 platform_public_key 走公钥，否则走平台证书自动下载
+func signMode(cfg *WxpayConfig) string {
+	m := strings.ToLower(strings.TrimSpace(cfg.SignMode))
+	switch m {
+	case "platform_certificate", "cert", "certificate", "platform_cert":
+		return "platform_certificate"
+	case "public_key", "pubkey", "key":
+		return "public_key"
+	}
+	if strings.TrimSpace(cfg.PlatformPublicKey) != "" || strings.TrimSpace(cfg.PlatformPubKeyPath) != "" {
+		return "public_key"
+	}
+	return "platform_certificate"
+}
+
+// ensurePlatformCertificates 用官方 SDK 单例证书下载器为商户注册平台证书（首次同步下载，之后定时更新）。
+// 同一商户重复调用幂等，避免每次下单都重新下载证书。
+func (p *WxpayPlugin) ensurePlatformCertificates(cfg *WxpayConfig, rsaKey *rsa.PrivateKey, serialNo string) error {
+	mgr := downloader.MgrInstance()
+	if mgr.HasDownloader(context.Background(), cfg.MchID) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := mgr.RegisterDownloaderWithPrivateKey(ctx, rsaKey, serialNo, cfg.MchID, cfg.AppKey); err != nil {
+		return fmt.Errorf("下载微信支付平台证书失败（请检查商户私钥、证书序列号与 APIv3 密钥）：%v", err)
+	}
+	log.Printf("[wxpay_platform_cert_registered] mchid=%s", cfg.MchID)
+	return nil
+}
+
 func wrapWxpayConfigMismatchError(err error, cfg *WxpayConfig) error {
 	if err == nil || cfg == nil {
 		return err
@@ -348,6 +392,14 @@ func (p *WxpayPlugin) getClientAndConfig(channel model.Channel) (*core.Client, *
 	opts := []core.ClientOption{
 		option.WithoutValidator(),
 		option.WithMerchantCredential(cfg.MchID, serialNo, rsaKey),
+	}
+
+	// 平台证书模式：先确保官方 SDK 的证书下载器已注册（幂等）。
+	if signMode(cfg) == "platform_certificate" {
+		if err := p.ensurePlatformCertificates(cfg, rsaKey, serialNo); err != nil {
+			log.Printf("[wxpay_get_client_failed] channel_id=%d, reason=register platform cert downloader failed, error=%s", channel.ID, err.Error())
+			return nil, nil, err
+		}
 	}
 
 	client, err := core.NewClient(context.Background(), opts...)
@@ -802,7 +854,7 @@ func (p *WxpayPlugin) Notify(tradeNo string, c *gin.Context) (plugin.NotifyResul
 		return plugin.NotifyResult{Success: false, Message: err.Error()}, err
 	}
 
-	// 验证回调签名
+	// 验证回调签名。平台证书自动下载模式且本地未配置平台证书/公钥时，使用官方 SDK 的证书访问器验签。
 	wxTimestamp := c.GetHeader("Wechatpay-Timestamp")
 	wxNonce := c.GetHeader("Wechatpay-Nonce")
 	wxSignature := c.GetHeader("Wechatpay-Signature")
@@ -816,32 +868,13 @@ func (p *WxpayPlugin) Notify(tradeNo string, c *gin.Context) (plugin.NotifyResul
 		log.Printf("[wxpay_notify_failed] trade_no=%s, reason=invalid timestamp, error=%s", tradeNo, err.Error())
 		return plugin.NotifyResult{Success: false, Message: "invalid wechatpay timestamp"}, err
 	}
-	if err := p.verifyNotifySignature(wxTimestamp, wxNonce, string(body), wxSignature, wxSerial, cfg); err != nil {
-		log.Printf("[wxpay_notify_failed] trade_no=%s, reason=signature verification failed, error=%s", tradeNo, err.Error())
-		return plugin.NotifyResult{Success: false, Message: "signature verification failed"}, err
-	}
 
-	var notifyData map[string]interface{}
-	if err := json.Unmarshal(body, &notifyData); err != nil {
-		log.Printf("[wxpay_notify_failed] trade_no=%s, reason=parse notify data failed, error=%s", tradeNo, err.Error())
-		return plugin.NotifyResult{Success: false, Message: "parse notify data failed"}, err
-	}
-
-	resource, ok := notifyData["resource"].(map[string]interface{})
-	if !ok {
-		log.Printf("[wxpay_notify_failed] trade_no=%s, reason=missing resource field", tradeNo)
-		return plugin.NotifyResult{Success: false, Message: "missing resource field"}, nil
-	}
-
-	ciphertext, _ := resource["ciphertext"].(string)
-	nonce, _ := resource["nonce"].(string)
-	associatedData, _ := resource["associated_data"].(string)
-
-	plaintext, err := p.decryptCiphertext(ciphertext, nonce, associatedData, cfg.AppKey)
+	notifyData, plaintext, err := p.verifyAndDecryptNotify(c.Request.Context(), body, wxTimestamp, wxNonce, wxSignature, wxSerial, cfg)
 	if err != nil {
-		log.Printf("[wxpay_notify_failed] trade_no=%s, reason=decrypt failed, error=%s", tradeNo, err.Error())
-		return plugin.NotifyResult{Success: false, Message: "decrypt failed: " + err.Error()}, err
+		log.Printf("[wxpay_notify_failed] trade_no=%s, reason=verify/decrypt failed, error=%s", tradeNo, err.Error())
+		return plugin.NotifyResult{Success: false, Message: err.Error()}, err
 	}
+	_ = notifyData
 
 	var result struct {
 		OutTradeNo     string `json:"out_trade_no"`
@@ -885,6 +918,95 @@ func (p *WxpayPlugin) Notify(tradeNo string, c *gin.Context) (plugin.NotifyResul
 
 	log.Printf("[wxpay_notify_failed] trade_no=%s, trade_state=%s, desc=%s", tradeNo, result.TradeState, result.TradeStateDesc)
 	return plugin.NotifyResult{Success: false, Message: result.TradeStateDesc}, nil
+}
+
+// verifyAndDecryptNotify 验签并解密微信回调：平台证书自动下载模式（且本地无静态证书/公钥）下用官方 SDK 的
+// 证书访问器验签；其余情况沿用本插件既有的静态证书/公钥验签逻辑。
+func (p *WxpayPlugin) verifyAndDecryptNotify(ctx context.Context, body []byte, timestamp, nonce, signature, serial string, cfg *WxpayConfig) (map[string]interface{}, string, error) {
+	useAuto := signMode(cfg) == "platform_certificate" && !hasStaticVerifyMaterial(cfg)
+	if useAuto {
+		// 极端情况下通知先于任何下单到达，确保证书下载器已注册（幂等）。
+		priv, perr := p.resolvePrivateKey(cfg)
+		if perr != nil {
+			return nil, "", fmt.Errorf("load private key failed: %v", perr)
+		}
+		block, _ := pem.Decode([]byte(priv))
+		if block == nil {
+			return nil, "", fmt.Errorf("invalid private key")
+		}
+		rsaKey, kerr := parseRSAPrivateKey(block.Bytes)
+		if kerr != nil {
+			return nil, "", fmt.Errorf("parse private key failed: %v", kerr)
+		}
+		serialNo, serr := p.resolveMerchantSerialNo(cfg)
+		if serr != nil {
+			return nil, "", fmt.Errorf("resolve serial no failed: %v", serr)
+		}
+		if err := p.ensurePlatformCertificates(cfg, rsaKey, serialNo); err != nil {
+			return nil, "", err
+		}
+		visitor := downloader.MgrInstance().GetCertificateVisitor(cfg.MchID)
+		handler, herr := notify.NewRSANotifyHandler(cfg.AppKey, verifiers.NewSHA256WithRSAVerifier(visitor))
+		if herr != nil {
+			return nil, "", fmt.Errorf("build notify handler failed: %v", herr)
+		}
+		var tx payments.Transaction
+		httpReq := buildNotifyRequest(body, timestamp, nonce, signature, serial)
+		if _, verr := handler.ParseNotifyRequest(ctx, httpReq, &tx); verr != nil {
+			return nil, "", fmt.Errorf("signature verification failed: %v", verr)
+		}
+		if tx.Amount == nil || tx.Amount.Total == nil {
+			return nil, "", fmt.Errorf("notify missing amount")
+		}
+		plain, merr := json.Marshal(tx)
+		if merr != nil {
+			return nil, "", merr
+		}
+		return nil, string(plain), nil
+	}
+
+	// 静态证书/公钥验签 + 手工 AES-GCM 解密（原有逻辑）。
+	if err := p.verifyNotifySignature(timestamp, nonce, string(body), signature, serial, cfg); err != nil {
+		return nil, "", fmt.Errorf("signature verification failed: %v", err)
+	}
+	var notifyData map[string]interface{}
+	if err := json.Unmarshal(body, &notifyData); err != nil {
+		return nil, "", fmt.Errorf("parse notify data failed: %v", err)
+	}
+	resource, ok := notifyData["resource"].(map[string]interface{})
+	if !ok {
+		return nil, "", fmt.Errorf("missing resource field")
+	}
+	ciphertext, _ := resource["ciphertext"].(string)
+	n, _ := resource["nonce"].(string)
+	associatedData, _ := resource["associated_data"].(string)
+	plaintext, err := p.decryptCiphertext(ciphertext, n, associatedData, cfg.AppKey)
+	if err != nil {
+		return nil, "", fmt.Errorf("decrypt failed: %v", err)
+	}
+	return notifyData, plaintext, nil
+}
+
+// buildNotifyRequest 用原始 body 与微信签名头重建一个 http.Request，交给官方 SDK 的通知处理器验签/解密。
+func buildNotifyRequest(body []byte, timestamp, nonce, signature, serial string) *http.Request {
+	req, _ := http.NewRequest(http.MethodPost, "https://api.mch.weixin.qq.com/", bytes.NewReader(body))
+	req.Header.Set("Wechatpay-Timestamp", timestamp)
+	req.Header.Set("Wechatpay-Nonce", nonce)
+	req.Header.Set("Wechatpay-Signature", signature)
+	req.Header.Set("Wechatpay-Serial", serial)
+	req.Header.Set("Wechatpay-Signature-Type", "WECHATPAY2-SHA256-RSA2048")
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
+func hasStaticVerifyMaterial(cfg *WxpayConfig) bool {
+	if strings.TrimSpace(cfg.PlatformPublicKey) != "" || strings.TrimSpace(cfg.PlatformPubKeyPath) != "" {
+		return true
+	}
+	if strings.TrimSpace(cfg.PlatformCert) != "" || strings.TrimSpace(cfg.PlatformCertPath) != "" {
+		return true
+	}
+	return false
 }
 
 func (p *WxpayPlugin) verifyNotifySignature(timestamp, nonce, body, signature, serial string, cfg *WxpayConfig) error {
@@ -1424,10 +1546,13 @@ func (p *WxpayPlugin) TestConfig(config string) (bool, string) {
 		log.Printf("[wxpay_test_config_failed] reason=resolve serial_no failed, error=%s", err.Error())
 		return false, "缺少商户证书序列号(serial_no)，请填写或提供merchant_cert自动解析"
 	}
-	if _, errCert := p.resolvePlatformCert(&cfg); errCert != nil {
-		if _, errPub := p.resolvePlatformPublicKey(&cfg); errPub != nil {
-			log.Printf("[wxpay_test_config_failed] reason=missing verify key, cert_error=%s, pubkey_error=%s", errCert.Error(), errPub.Error())
-			return false, "缺少回调验签材料：请配置平台证书(platform_cert)或平台公钥(platform_public_key)"
+	// 验签材料：平台证书自动下载模式下由 SDK 在线获取，无需本地静态证书/公钥；其余模式必须配置其一。
+	if signMode(&cfg) != "platform_certificate" || hasStaticVerifyMaterial(&cfg) {
+		if _, errCert := p.resolvePlatformCert(&cfg); errCert != nil {
+			if _, errPub := p.resolvePlatformPublicKey(&cfg); errPub != nil {
+				log.Printf("[wxpay_test_config_failed] reason=missing verify key, cert_error=%s, pubkey_error=%s", errCert.Error(), errPub.Error())
+				return false, "缺少回调验签材料：请配置平台证书(platform_cert)或平台公钥(platform_public_key)"
+			}
 		}
 	}
 

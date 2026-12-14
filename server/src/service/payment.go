@@ -434,21 +434,47 @@ func (s *PaymentService) SelectChannel(uid uint, typeID int, channelID int) (*mo
 
 // 提交支付
 func (s *PaymentService) SubmitPayment(params SubmitParams) (map[string]interface{}, error) {
+	order, channel, err := s.BuildPendingOrder(params)
+	if err != nil {
+		return nil, err
+	}
+
+	method, err := resolveSubmitMethod(*channel, params)
+	if err != nil {
+		log.Printf("[submit_payment_failed] trade_no=%s, channel_id=%d, plugin=%s, paymethod=%s, reason=resolve method failed, error=%s", order.TradeNo, channel.ID, channel.Plugin, channel.Paymethod, err.Error())
+		return nil, err
+	}
+
+	result, err := s.submitForOrder(order, channel, params, method)
+	if err != nil {
+		return nil, err
+	}
+
+	return map[string]interface{}{
+		"trade_no": order.TradeNo,
+		"result":   result,
+		"order":    order,
+	}, nil
+}
+
+// BuildPendingOrder 完成下单前的全部校验与服务端计算（商户、风控、通道、金额、费率），创建待支付订单并返回，
+// 但**不**向支付渠道提交。供收银台/易支付等“先建单、后付款”的流程复用，保证金额/商户/商品/回调全部由服务端决定。
+func (s *PaymentService) BuildPendingOrder(params SubmitParams) (*model.Order, *model.Channel, error) {
 	// 获取商户
 	user, err := s.authSvc.GetUser(params.UID)
 	if err != nil {
 		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, reason=merchant not found, error=%s", params.UID, params.OutTradeNo, err.Error())
-		return nil, errors.New("商户不存在")
+		return nil, nil, errors.New("商户不存在")
 	}
 
 	if user.Status != 1 {
 		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, reason=merchant disabled, status=%d", params.UID, params.OutTradeNo, user.Status)
-		return nil, errors.New("商户已被禁用")
+		return nil, nil, errors.New("商户已被禁用")
 	}
 
 	if user.Pay != 1 {
-		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, reason=merchant no pay permission")
-		return nil, errors.New("商户没有支付权限")
+		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, reason=merchant no pay permission", params.UID, params.OutTradeNo)
+		return nil, nil, errors.New("商户没有支付权限")
 	}
 
 	// 执行风控检查
@@ -457,14 +483,14 @@ func (s *PaymentService) SubmitPayment(params SubmitParams) (map[string]interfac
 	riskResult := riskSvc.CheckPaymentRisk(params.UID, params.IP, params.Name, params.Money)
 	if !riskResult.Passed {
 		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, ip=%s, risk_code=%d, reason=%s", params.UID, params.OutTradeNo, params.IP, riskResult.Code, riskResult.Msg)
-		return nil, errors.New(riskResult.Msg)
+		return nil, nil, errors.New(riskResult.Msg)
 	}
 
 	// 选择通道
 	channel, err := s.SelectChannel(params.UID, params.Type, params.ChannelID)
 	if err != nil {
 		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, reason=select channel failed, error=%s", params.UID, params.OutTradeNo, err.Error())
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 检查金额限制
@@ -472,21 +498,21 @@ func (s *PaymentService) SubmitPayment(params SubmitParams) (map[string]interfac
 		minMoney, _ := strconv.ParseFloat(channel.Paymin, 10)
 		if params.Money < minMoney {
 			log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, money=%.2f, min_money=%s, reason=below minimum", params.UID, params.OutTradeNo, params.Money, channel.Paymin)
-			return nil, errors.New("最低支付金额" + channel.Paymin)
+			return nil, nil, errors.New("最低支付金额" + channel.Paymin)
 		}
 	}
 	if channel.Paymax != "" {
 		maxMoney, _ := strconv.ParseFloat(channel.Paymax, 10)
 		if params.Money > maxMoney {
 			log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, money=%.2f, max_money=%s, reason=exceeds maximum", params.UID, params.OutTradeNo, params.Money, channel.Paymax)
-			return nil, errors.New("最高支付金额" + channel.Paymax)
+			return nil, nil, errors.New("最高支付金额" + channel.Paymax)
 		}
 	}
 
 	// 检查域名授权
 	if domain != "" && !s.orderSvc.CheckDomainAuth(params.UID, domain) {
-		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, domain=%s, reason=domain not authorized")
-		return nil, errors.New("域名未授权")
+		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, domain=%s, reason=domain not authorized", params.UID, params.OutTradeNo, domain)
+		return nil, nil, errors.New("域名未授权")
 	}
 
 	// 计算费率
@@ -534,21 +560,20 @@ func (s *PaymentService) SubmitPayment(params SubmitParams) (map[string]interfac
 
 	if err := config.DB.Create(order).Error; err != nil {
 		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, reason=create order failed, error=%s", params.UID, params.OutTradeNo, err.Error())
-		return nil, errors.New("创建订单失败")
+		return nil, nil, errors.New("创建订单失败")
 	}
 
-	// 加载插件并提交
+	return order, channel, nil
+}
+
+// submitForOrder 向支付渠道提交一笔已创建的待支付订单，返回渠道的收银结果。
+func (s *PaymentService) submitForOrder(order *model.Order, channel *model.Channel, params SubmitParams, method string) (plugin.SubmitResult, error) {
+	tradeNo := order.TradeNo
 	pluginName := channel.Plugin
 	pluginHandler := plugin.GetHandler(pluginName)
 	if pluginHandler == nil {
-		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, plugin=%s, reason=plugin not found")
-		return nil, errors.New("支付通道插件不存在")
-	}
-
-	method, err := resolveSubmitMethod(*channel, params)
-	if err != nil {
-		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, channel_id=%d, plugin=%s, paymethod=%s, reason=resolve method failed, error=%s", params.UID, params.OutTradeNo, channel.ID, channel.Plugin, channel.Paymethod, err.Error())
-		return nil, err
+		log.Printf("[submit_payment_failed] trade_no=%s, plugin=%s, reason=plugin not found", tradeNo, pluginName)
+		return plugin.SubmitResult{}, errors.New("支付通道插件不存在")
 	}
 
 	// 构造插件参数
@@ -556,12 +581,12 @@ func (s *PaymentService) SubmitPayment(params SubmitParams) (map[string]interfac
 	log.Printf("[notify_base_resolved] trade_no=%s, source=%s, base_url=%s, notify_url=%s", tradeNo, notifySource, strings.TrimSpace(params.BaseURL), platformNotifyURL)
 	pluginParams := map[string]interface{}{
 		"trade_no":     tradeNo,
-		"out_trade_no": params.OutTradeNo,
-		"money":        params.Money,
-		"name":         params.Name,
+		"out_trade_no": order.OutTradeNo,
+		"money":        order.Money,
+		"name":         order.Name,
 		"notify_url":   platformNotifyURL,
-		"return_url":   params.ReturnURL,
-		"param":        params.Param,
+		"return_url":   order.ReturnURL,
+		"param":        order.Param,
 		"openid":       strings.TrimSpace(params.Openid),
 		"ip":           params.IP,
 		"device":       params.Device,
@@ -572,16 +597,47 @@ func (s *PaymentService) SubmitPayment(params SubmitParams) (map[string]interfac
 	// 调用插件提交
 	result, err := pluginHandler.Submit(pluginParams)
 	if err != nil {
-		log.Printf("[submit_payment_failed] uid=%d, out_trade_no=%s, plugin=%s, reason=plugin submit failed, error=%s", params.UID, params.OutTradeNo, pluginName, err.Error())
-		return nil, err
+		log.Printf("[submit_payment_failed] trade_no=%s, plugin=%s, reason=plugin submit failed, error=%s", tradeNo, pluginName, err.Error())
+		return plugin.SubmitResult{}, err
 	}
-	log.Printf("[submit_payment_notify_route] trade_no=%s, plugin=%s, upstream_notify=%s, merchant_notify=%s", tradeNo, pluginName, platformNotifyURL, strings.TrimSpace(params.NotifyURL))
+	log.Printf("[submit_payment_notify_route] trade_no=%s, plugin=%s, upstream_notify=%s, merchant_notify=%s", tradeNo, pluginName, platformNotifyURL, strings.TrimSpace(order.NotifyURL))
+	return result, nil
+}
 
-	return map[string]interface{}{
-		"trade_no": tradeNo,
-		"result":   result,
-		"order":    order,
-	}, nil
+// PayOrder 对一笔已存在的待支付订单发起渠道支付（收银台在用户确认支付时调用）。
+// 金额、商品、商户全部取自数据库订单，客户端只能选择支付方式和传入（微信内）OpenID。
+func (s *PaymentService) PayOrder(tradeNo, method, openid, device, baseURL, ip string) (plugin.SubmitResult, error) {
+	order, err := s.orderSvc.GetOrder(tradeNo)
+	if err != nil {
+		return plugin.SubmitResult{}, err
+	}
+	if order.Status != model.OrderStatusPending {
+		return plugin.SubmitResult{}, errors.New("订单状态不允许支付（可能已支付或已关闭）")
+	}
+	channel, err := s.GetChannelConfig(order.Channel)
+	if err != nil {
+		return plugin.SubmitResult{}, err
+	}
+	params := SubmitParams{
+		UID:        order.UID,
+		OutTradeNo: order.OutTradeNo,
+		Type:       order.Type,
+		Name:       order.Name,
+		Money:      order.Money,
+		NotifyURL:  order.NotifyURL,
+		ReturnURL:  order.ReturnURL,
+		Param:      order.Param,
+		Openid:     openid,
+		IP:         ip,
+		Device:     device,
+		Method:     method,
+		BaseURL:    baseURL,
+	}
+	resolvedMethod, err := resolveSubmitMethod(*channel, params)
+	if err != nil {
+		return plugin.SubmitResult{}, err
+	}
+	return s.submitForOrder(order, channel, params, resolvedMethod)
 }
 
 // 扫码支付提交

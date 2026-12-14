@@ -628,6 +628,12 @@ func (h *PayHandler) Return(c *gin.Context) {
 		return
 	}
 
+	// 若订单由外部业务应用发起（易支付/带 return_url），优先跳回业务应用。
+	if ru := strings.TrimSpace(order.ReturnURL); ru != "" && (strings.HasPrefix(ru, "http://") || strings.HasPrefix(ru, "https://")) {
+		c.Redirect(http.StatusFound, ru)
+		return
+	}
+
 	// 获取通道信息，调用插件处理同步回调
 	channel, err := h.paymentSvc.GetChannelConfig(order.Channel)
 	if err == nil {

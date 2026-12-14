@@ -1,0 +1,27 @@
+# 依赖与构建产物
+web/node_modules/
+web/dist/
+
+# 前端产物由 Dockerfile 构建后注入 embed 目录；仓库只保留占位文件
+server/src/static/dist/*
+!server/src/static/dist/.gitkeep
+
+# 运行时数据（SQLite、备份、上传）
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# 项目私有内容：真实域名、商户号、生产配置，只留本机
+docs/private/
+deploy/private/
+
+# 本地环境文件
+.env
+.env.*
+!.env.example
+
+# 编辑器/系统
+.DS_Store
+.idea/
+.vscode/

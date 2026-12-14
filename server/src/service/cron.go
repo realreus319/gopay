@@ -218,19 +218,27 @@ func RetryNotifyTask() {
 	log.Println("[cron] retry notify task started")
 
 	var orders []model.Order
-	// 查找已支付但未通知的订单，或通知失败的订单
-	config.DB.Where("status = 1 AND (notify = 0 OR notify = 2) AND notifytime < ?",
-		time.Now().Add(-5*time.Minute)).Limit(100).Find(&orders)
+	// 查找已支付但未通知（notify=0）或通知失败（notify=2）的订单，真正重发商户通知。
+	config.DB.Where("status = 1 AND (notify = 0 OR notify = 2) AND (notifytime IS NULL OR notifytime < ?)",
+		time.Now().Add(-2*time.Minute)).Order("notifytime ASC").Limit(200).Find(&orders)
 
+	orderSvc := NewOrderService()
+	success := 0
 	for _, order := range orders {
-		log.Printf("[cron] retry notify order: trade_no=%s", order.TradeNo)
-		// 实际通知逻辑由payment服务处理
-		// 这里仅标记为重试中
-		config.DB.Model(&order).Updates(map[string]interface{}{
-			"notify":     2,
-			"notifytime": time.Now(),
-		})
+		log.Printf("[cron] retry notify order: trade_no=%s, notify=%d", order.TradeNo, order.Notify)
+		count := order.NotifyCount + 1
+		config.DB.Model(&model.Order{}).Where("trade_no = ?", order.TradeNo).Update("notify_count", count)
+		order.NotifyCount = count
+		if count > 12 {
+			// 超过 12 次仍失败则放弃，避免无限重试。
+			config.DB.Model(&model.Order{}).Where("trade_no = ?", order.TradeNo).Update("notify", 3)
+			log.Printf("[cron] retry notify giveup: trade_no=%s", order.TradeNo)
+			continue
+		}
+		orderSvc.notifyMerchant(order)
+		success++
 	}
+	log.Printf("[cron] retry notify completed: candidates=%d, attempted=%d", len(orders), success)
 }
 
 type orderQueryPlugin interface {
@@ -394,7 +402,7 @@ func OrderQueryTask() {
 		Select("trade_no", "channel", "money", "status", "addtime").
 		Where("status = ? AND addtime >= ? AND addtime < ?", model.OrderStatusPending, oldest, cutoff).
 		Order("addtime ASC").
-		Limit(100).
+		Limit(500).
 		Find(&orders)
 	if len(orders) == 0 {
 		log.Println("[cron] order query task: no pending orders")

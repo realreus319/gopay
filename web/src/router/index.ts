@@ -20,6 +20,11 @@ const routes: RouteRecordRaw[] = [
     name: 'Cashier',
     component: () => import('@/views/cashier/index.vue')
   },
+  {
+    path: '/cashier/pay',
+    name: 'CashierPay',
+    component: () => import('@/views/cashier/pay.vue')
+  },
   // 管理员登录
   {
     path: '/admin/login',

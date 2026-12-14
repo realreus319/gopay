@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"gopay/src/config"
+	"gopay/src/epay"
 	"gopay/src/model"
 	"gopay/src/plugin"
 )
@@ -497,16 +498,6 @@ func (s *OrderService) notifyMerchant(order model.Order) {
 		return
 	}
 
-	// 构造通知数据
-	params := map[string]string{
-		"trade_no":     order.TradeNo,
-		"out_trade_no": order.OutTradeNo,
-		"type":         strconv.Itoa(order.Type),
-		"status":       "1",
-		"money":        strconv.FormatFloat(order.Money, 'f', 2, 64),
-		"realmoney":    strconv.FormatFloat(order.Realmoney, 'f', 2, 64),
-	}
-
 	// 获取商户密钥进行签名
 	var user model.User
 	if config.DB.First(&user, order.UID).Error != nil {
@@ -514,7 +505,38 @@ func (s *OrderService) notifyMerchant(order model.Order) {
 		return
 	}
 
-	params["sign"] = s.authSvc.MakeSign(params, user.Key)
+	// 构造通知数据。易支付来源的订单按易支付 V1 协议回调（字段/签名/应答都要对齐），
+	// 其余订单沿用平台 OpenAPI 的 HMAC-SHA256 通知。
+	var params map[string]string
+	var sign string
+	if isEpayOrder(order) {
+		params = map[string]string{
+			"pid":          strconv.FormatUint(uint64(user.UID), 10),
+			"trade_no":     order.TradeNo,
+			"out_trade_no": order.OutTradeNo,
+			"type":         "wxpay",
+			"name":         order.Name,
+			"money":        strconv.FormatFloat(order.Money, 'f', 2, 64),
+			"trade_status": "TRADE_SUCCESS",
+			"param":        order.Param,
+		}
+		if !order.Endtime.IsZero() {
+			params["endtime"] = order.Endtime.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05")
+		}
+		sign = epay.Sign(params, user.Key)
+		params["sign"] = sign
+		params["sign_type"] = "MD5"
+	} else {
+		params = map[string]string{
+			"trade_no":     order.TradeNo,
+			"out_trade_no": order.OutTradeNo,
+			"type":         strconv.Itoa(order.Type),
+			"status":       "1",
+			"money":        strconv.FormatFloat(order.Money, 'f', 2, 64),
+			"realmoney":    strconv.FormatFloat(order.Realmoney, 'f', 2, 64),
+		}
+		params["sign"] = s.authSvc.MakeSign(params, user.Key)
+	}
 
 	// 发送HTTP POST通知
 	formData := url.Values{}
@@ -906,4 +928,38 @@ func (s *OrderService) GetOrderDetail(tradeNo string) (map[string]interface{}, e
 	}
 
 	return detail, nil
+}
+
+// GetOrderByTradeNoAny 按平台交易号取订单（不区分状态），供收银台/易支付使用。
+func (s *OrderService) GetOrderByTradeNoAny(tradeNo string) (*model.Order, error) {
+	return s.GetOrder(strings.TrimSpace(tradeNo))
+}
+
+// PayTypeByMethod 把支付方式映射到系统里已启用的支付类型 ID。兼容不同站点的命名（wechat/wechatpay/wxpay 等）。
+func (s *OrderService) PayTypeByMethod(method string) (int, error) {
+	name := strings.ToLower(strings.TrimSpace(method))
+	var candidates []string
+	switch name {
+	case "wechat", "wechatpay", "wxpay", "weixin", "wx":
+		candidates = []string{"wechatpay", "wechat", "wxpay", "weixin"}
+	case "alipay", "ali":
+		candidates = []string{"alipay", "ali"}
+	default:
+		if name == "" {
+			return 0, errors.New("缺少支付方式")
+		}
+		candidates = []string{name}
+	}
+	for _, c := range candidates {
+		var pt model.PayType
+		if err := config.DB.Where("name = ? AND status = 1", c).Order("id ASC").First(&pt).Error; err == nil {
+			return int(pt.ID), nil
+		}
+	}
+	return 0, fmt.Errorf("系统未配置可用的支付类型：%s", name)
+}
+
+// isEpayOrder 判断订单是否来自易支付兼容层（ext 标记），用于选择回调协议。
+func isEpayOrder(order model.Order) bool {
+	return strings.Contains(order.Ext, `"epay"`)
 }
